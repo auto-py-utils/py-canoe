@@ -3,12 +3,20 @@ import win32com.client
 from py_canoe.core.child_elements.modules import Modules
 from py_canoe.core.child_elements.test_case import TestCase
 from py_canoe.core.child_elements.test_libraries import TestLibraries
+from py_canoe.core.child_elements.test_module_tree import TestTreeNode, TestTreeNodeKind
 from py_canoe.core.child_elements.test_report import TestReport
 from py_canoe.core.child_elements.test_setup_item import TestSetupItem
 from py_canoe.core.com_session import dispatch_com_object, with_com_events
 from py_canoe.helpers.common import DoEventsUntil, logger, wait
 
 TEST_MODULE_START_EVENT_TIMEOUT = 5  # seconds
+
+# TestSequenceItemEx.Type values (CANoe COM API)
+_SEQUENCE_ITEM_KINDS = {
+    0: TestTreeNodeKind.UNDEFINED,
+    1: TestTreeNodeKind.CASE,
+    2: TestTreeNodeKind.GROUP,
+}
 
 
 class TestModuleEvents:
@@ -426,6 +434,38 @@ class TestModule(TestSetupItem):
         The Sequence contains test cases and test groups as a tree structure.
         """
         return self.com_object.Sequence
+
+    def get_test_tree(self) -> list[TestTreeNode]:
+        """Returns the test groups and test cases of this module as a hierarchy.
+
+        Uses TestModule.SequenceEx (CANoe 15 SP3 and later), which keeps the
+        nesting of test groups. Unlike get_all_test_cases(), the result is not
+        flattened.
+
+        Returns:
+            list[TestTreeNode]: Top-level nodes in CANoe order. Test groups hold
+            their children in ``children``; test cases have no children.
+
+        Example:
+            >>> for node in test_module.get_test_tree():
+            ...     print(node.kind, node.name, [c.name for c in node.children])
+        """
+        return self._sequence_ex_nodes(self.com_object.SequenceEx)
+
+    def _sequence_ex_nodes(self, sequence_ex) -> list[TestTreeNode]:
+        nodes = []
+        for index in range(1, sequence_ex.Count + 1):
+            item = sequence_ex.Item(index)
+            kind = _SEQUENCE_ITEM_KINDS[item.Type]
+            is_group = kind is TestTreeNodeKind.GROUP
+            nodes.append(TestTreeNode(
+                kind=kind,
+                name=item.Name,
+                enabled=item.Enabled,
+                ident=item.Ident if kind is TestTreeNodeKind.CASE else "",
+                children=tuple(self._sequence_ex_nodes(item.SequenceEx)) if is_group else (),
+            ))
+        return nodes
 
     def _collect_test_cases(self, sequence, test_cases: dict) -> dict:
         """Recursively collect all TestCase objects from a TestSequence.

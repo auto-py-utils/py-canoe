@@ -1,4 +1,5 @@
 from py_canoe.core.child_elements.test_module import TestModule
+from py_canoe.core.child_elements.test_module_tree import TestTreeNode, TestTreeNodeKind
 from py_canoe.core.child_elements.test_modules import TestModules
 from py_canoe.core.child_elements.test_report import TestReport
 from py_canoe.core.child_elements.test_setup_folder_ext import TestSetupFolderExt
@@ -27,6 +28,7 @@ class TestEnvironment:
         save_as: Saves the test environment in older formats.
         stop_sequence: Stops the test sequence (deprecated).
         get_all_test_modules: Recursively fetches all test modules from all folders and items.
+        get_test_module_tree: Returns folders and test modules as a hierarchy.
     """
 
     __test__ = False
@@ -157,6 +159,40 @@ class TestEnvironment:
                 all_test_modules[tm_name] = tm_inst
 
         return all_test_modules
+
+    def get_test_module_tree(self) -> list[TestTreeNode]:
+        """Returns the folders and test modules of this environment as a hierarchy.
+
+        Each test module node holds its test groups and test cases (see
+        TestModule.get_test_tree). Folders are returned before the modules placed
+        directly in the environment, because CANoe exposes them as separate
+        collections and the interleaved order of the test setup is not available.
+
+        Returns:
+            list[TestTreeNode]: Top-level folder and module nodes.
+        """
+        nodes = [self.__folder_tree_node(folder) for folder in self.folders.iter_items()]
+        nodes.extend(self.__module_tree_node(tm) for tm in self.test_modules.iter_items())
+        return nodes
+
+    def __folder_tree_node(self, folder: 'TestSetupFolderExt') -> TestTreeNode:
+        children = [self.__folder_tree_node(sub) for sub in folder.folders.iter_items()]
+        children.extend(self.__module_tree_node(tm) for tm in folder.test_modules.iter_items())
+        return TestTreeNode(
+            kind=TestTreeNodeKind.FOLDER,
+            name=folder.name,
+            enabled=folder.enabled,
+            children=tuple(children),
+        )
+
+    @staticmethod
+    def __module_tree_node(module: TestModule) -> TestTreeNode:
+        return TestTreeNode(
+            kind=TestTreeNodeKind.MODULE,
+            name=module.name,
+            enabled=module.enabled,
+            children=tuple(module.get_test_tree()),
+        )
 
     def __fetch_test_modules_from_folder(self, folder: 'TestSetupFolderExt') -> dict:
         """Recursively fetches test modules from a TestSetupFolderExt object."""

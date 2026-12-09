@@ -371,6 +371,12 @@ test_folder.name = 'Renamed Folder'
 # Recursively fetch all test modules in the environment (including those in folders)
 all_modules = test_env.get_all_test_modules()
 
+# Fetch folders and modules as a hierarchy (test groups and test cases are nested)
+for node in test_env.get_test_module_tree():
+    print(node.kind, node.name, node.enabled)  # e.g. TestTreeNodeKind.FOLDER, 'F1', True
+    for child in node.children:
+        ...  # module -> groups -> cases, each node has .name, .enabled, .ident, .children
+
 # Access report settings
 report = test_env.report
 print(report.last_written_full_name)  # path of the last generated test report

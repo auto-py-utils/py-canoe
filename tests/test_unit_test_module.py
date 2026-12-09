@@ -9,10 +9,13 @@ Unit tests for test module and test case features:
 - Configuration.get_test_module_result (report + test case verdicts)
 """
 
+from contextlib import contextmanager
 from unittest.mock import MagicMock, Mock, patch
 
 from py_canoe.core.child_elements.test_case import TestCase
+from py_canoe.core.child_elements.test_environment import TestEnvironment
 from py_canoe.core.child_elements.test_module import TestModule
+from py_canoe.core.child_elements.test_module_tree import TestTreeNodeKind
 from py_canoe.core.child_elements.test_tree_element import (
     TestTreeElement,
     TestTreeElementType,
@@ -1354,4 +1357,133 @@ class TestExecuteTestConfigurationWithPatterns:
         assert mock_enable.call_args[0][1] == ()
         assert mock_enable.call_args[0][2] == ()
         assert mock_enable.call_args[0][3] == "name"
+
+
+# ===========================================================================
+# Test module hierarchy (SequenceEx) and environment folder/module tree
+# ===========================================================================
+
+def _make_collection(items):
+    """Build a 1-based Count/Item COM collection mock."""
+    collection = MagicMock()
+    collection.Count = len(items)
+    collection.Item = lambda idx: items[idx - 1]
+    return collection
+
+
+def _make_sequence_ex_item(name, item_type, enabled=True, ident="", children=()):
+    """Build a TestSequenceItemEx mock. Only groups expose nested children."""
+    item = MagicMock()
+    item.Name = name
+    item.Type = item_type
+    item.Enabled = enabled
+    item.Ident = ident
+    item.SequenceEx = _make_collection(list(children))
+    return item
+
+
+def _make_com_node(name, enabled=True, **collections):
+    """Build a COM mock with Name/Enabled and the given sub-collections set as attributes."""
+    node = MagicMock()
+    node.Name = name
+    node.Enabled = enabled
+    for attr, value in collections.items():
+        setattr(node, attr, value)
+    return node
+
+
+@contextmanager
+def _com_patches():
+    with patch("win32com.client.Dispatch", side_effect=lambda x: x), \
+         patch("win32com.client.WithEvents", return_value=MagicMock()), \
+         patch("win32com.client.CastTo", side_effect=_cast_to_side_effect):
+        yield
+
+
+def _make_module_with_sequence_ex(name, items):
+    com = _make_com_node(name, SequenceEx=_make_collection(items))
+    with _com_patches():
+        return TestModule(com)
+
+
+class TestGetTestTree:
+    def test_keeps_group_nesting_and_case_attributes(self):
+        nested_case = _make_sequence_ex_item("TC_Deep", 1, ident="ID-3")
+        inner_group = _make_sequence_ex_item("G_Inner", 2, children=[nested_case])
+        tm = _make_module_with_sequence_ex("M", [
+            _make_sequence_ex_item("TC_Top", 1, enabled=False, ident="ID-1"),
+            _make_sequence_ex_item("G_Outer", 2, children=[
+                _make_sequence_ex_item("TC_In", 1, ident="ID-2"),
+                inner_group,
+            ]),
+        ])
+
+        tree = tm.get_test_tree()
+
+        assert [n.name for n in tree] == ["TC_Top", "G_Outer"]
+        top_case, outer_group = tree
+        assert top_case.kind is TestTreeNodeKind.CASE
+        assert top_case.enabled is False
+        assert top_case.ident == "ID-1"
+        assert top_case.children == ()
+        assert outer_group.kind is TestTreeNodeKind.GROUP
+        assert outer_group.ident == ""
+        assert [c.name for c in outer_group.children] == ["TC_In", "G_Inner"]
+        assert outer_group.children[0].ident == "ID-2"
+        deep_case = outer_group.children[1].children[0]
+        assert deep_case.name == "TC_Deep"
+        assert deep_case.ident == "ID-3"
+
+    def test_empty_sequence_returns_empty_list(self):
+        assert _make_module_with_sequence_ex("M", []).get_test_tree() == []
+
+    def test_undefined_item_has_no_children(self):
+        tm = _make_module_with_sequence_ex("M", [_make_sequence_ex_item("X", 0)])
+
+        (node,) = tm.get_test_tree()
+
+        assert node.kind is TestTreeNodeKind.UNDEFINED
+        assert node.children == ()
+        assert node.ident == ""
+
+
+class TestGetTestModuleTree:
+    def test_folders_nest_sub_folders_and_modules(self):
+        module_in_sub = _make_com_node("M_sub", SequenceEx=_make_collection([]))
+        sub_folder = _make_com_node(
+            "F_sub", enabled=False,
+            Folders=_make_collection([]),
+            TestModules=_make_collection([module_in_sub]),
+        )
+        module_in_folder = _make_com_node(
+            "M_folder",
+            SequenceEx=_make_collection([_make_sequence_ex_item("TC_A", 1, ident="ID-A")]),
+        )
+        folder = _make_com_node(
+            "F1",
+            Folders=_make_collection([sub_folder]),
+            TestModules=_make_collection([module_in_folder]),
+        )
+        direct_module = _make_com_node("M_direct", SequenceEx=_make_collection([]))
+        env_com = _make_com_node(
+            "Env",
+            Folders=_make_collection([folder]),
+            TestModules=_make_collection([direct_module]),
+        )
+
+        with _com_patches():
+            tree = TestEnvironment(env_com).get_test_module_tree()
+
+        assert [n.name for n in tree] == ["F1", "M_direct"]
+        f1, m_direct = tree
+        assert f1.kind is TestTreeNodeKind.FOLDER
+        assert [c.name for c in f1.children] == ["F_sub", "M_folder"]
+        f_sub, m_folder = f1.children
+        assert f_sub.kind is TestTreeNodeKind.FOLDER
+        assert f_sub.enabled is False
+        assert [c.name for c in f_sub.children] == ["M_sub"]
+        assert f_sub.children[0].kind is TestTreeNodeKind.MODULE
+        assert m_folder.kind is TestTreeNodeKind.MODULE
+        assert m_folder.children[0].ident == "ID-A"
+        assert m_direct.kind is TestTreeNodeKind.MODULE
 
