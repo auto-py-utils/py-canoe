@@ -1,5 +1,4 @@
 import pythoncom
-import win32com.client
 
 from py_canoe.core.child_elements.modules import Modules
 from py_canoe.core.child_elements.test_case import TestCase
@@ -479,32 +478,25 @@ class TestModule(TestSetupItem):
             ))
         return nodes
 
-    def _collect_test_cases(self, sequence, test_cases: dict) -> dict:
-        """Recursively collect all TestCase objects from a TestSequence.
+    def _collect_sequence_ex_cases(self, sequence_ex, test_cases: dict[str, TestCase]) -> None:
+        """Recursively collect the TestCase objects of a TestSequenceEx.
 
-        A TestSequence contains TestSequenceItem objects that can be either
-        TestCase or TestGroup. TestGroups contain nested TestSequences.
+        Items are told apart by their Type, so no interface cast is needed.
+        Casting session proxies with win32com.client.CastTo always fails.
         """
-        for testSequenceItem in sequence:
-            try:
-                testGroup = win32com.client.CastTo(testSequenceItem, "ITestGroup")
-                if testGroup.Sequence.Count != 0:
-                    self._collect_test_cases(testGroup.Sequence, test_cases)
-            except Exception:
-                # Not a TestGroup (or group has no nested sequence): treat it
-                # as a TestCase. If even that cast fails, log and skip so we
-                # don't silently drop the item.
-                try:
-                    testCase = win32com.client.CastTo(testSequenceItem, "ITestCase")
-                    tc = TestCase(testCase)
-                    test_cases[tc.name] = tc
-                except Exception as e2:
-                    logger.error(
-                        f'Failed to cast test sequence item in module '
-                        f'"{self.name}" to ITestCase: {e2}'
-                    )
-                    continue
-        return test_cases
+        for index in range(1, sequence_ex.Count + 1):
+            item = sequence_ex.Item(index)
+            kind = _SEQUENCE_ITEM_KINDS[item.Type]
+            if kind is TestTreeNodeKind.CASE:
+                tc = TestCase(item)
+                test_cases[tc.name] = tc
+            elif kind is TestTreeNodeKind.GROUP:
+                self._collect_sequence_ex_cases(item.SequenceEx, test_cases)
+            else:
+                logger.warning(
+                    f'Skipped undefined test sequence item "{item.Name}" '
+                    f'in test module ({self.name}).'
+                )
 
     def get_all_test_cases(self) -> dict[str, TestCase]:
         """Returns all test cases in this test module as a dictionary.
@@ -523,11 +515,8 @@ class TestModule(TestSetupItem):
             >>> for name, tc in test_cases.items():
             ...     print(f"{name}: enabled={tc.enabled}, verdict={tc.verdict_name}")
         """
-        test_cases = {}
-        try:
-            self._collect_test_cases(self.sequence, test_cases)
-        except Exception as e:
-            logger.error(f'Error fetching test cases for test module ({self.name}): {e}')
+        test_cases: dict[str, TestCase] = {}
+        self._collect_sequence_ex_cases(self.com_object.SequenceEx, test_cases)
         return test_cases
 
     def get_test_case(self, test_case_name: str) -> TestCase | None:
