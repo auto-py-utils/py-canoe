@@ -1487,3 +1487,18 @@ class TestGetTestModuleTree:
         assert m_folder.children[0].ident == "ID-A"
         assert m_direct.kind is TestTreeNodeKind.MODULE
 
+    def test_tree_read_releases_event_sinks_of_temporary_modules(self):
+        sink = MagicMock()
+        module_com = _make_com_node("M", SequenceEx=_make_collection([]))
+        env_com = _make_com_node(
+            "Env",
+            Folders=_make_collection([]),
+            TestModules=_make_collection([module_com]),
+        )
+
+        with _com_patches(), patch("win32com.client.WithEvents", return_value=sink):
+            tree = TestEnvironment(env_com).get_test_module_tree()
+
+        assert [n.name for n in tree] == ["M"]
+        sink.close.assert_called_once()
+

@@ -187,11 +187,16 @@ class TestEnvironment:
 
     @staticmethod
     def __module_tree_node(module: TestModule) -> TestTreeNode:
+        # The module wrapper is temporary, so drop its event sink instead of leaving it in the session.
+        try:
+            children = tuple(module.get_test_tree())
+        finally:
+            module.release_events()
         return TestTreeNode(
             kind=TestTreeNodeKind.MODULE,
             name=module.name,
             enabled=module.enabled,
-            children=tuple(module.get_test_tree()),
+            children=children,
         )
 
     def __fetch_test_modules_from_folder(self, folder: 'TestSetupFolderExt') -> dict:

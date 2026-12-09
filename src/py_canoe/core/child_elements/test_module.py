@@ -1,3 +1,4 @@
+import pythoncom
 import win32com.client
 
 from py_canoe.core.child_elements.modules import Modules
@@ -434,6 +435,17 @@ class TestModule(TestSetupItem):
         The Sequence contains test cases and test groups as a tree structure.
         """
         return self.com_object.Sequence
+
+    def release_events(self) -> None:
+        """Disconnect this module's event sink.
+
+        Use only for a wrapper that is discarded right after use: CANoe keeps an
+        advised sink alive, so the sink is otherwise held until the session closes.
+        """
+        try:
+            self.test_module_events.close()
+        except pythoncom.com_error as error:
+            logger.debug(f"Test module event sink already disconnected: {error}")
 
     def get_test_tree(self) -> list[TestTreeNode]:
         """Returns the test groups and test cases of this module as a hierarchy.
