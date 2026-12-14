@@ -1,7 +1,7 @@
 # ---------------------------------------------------------------------------
 # THIS FILE IS AUTO-GENERATED - DO NOT EDIT MANUALLY
-# Generated: 2026-11-26T17:47:43.148159+00:00
-# py-canoe package version: 26.5.0
+# Generated: 2026-12-14T17:19:58.346297+00:00
+# py-canoe package version: 26.5.1
 # To update this file, run the generator: python -m py_canoe.helpers.gen_canoe_robot_lib
 # ---------------------------------------------------------------------------
 

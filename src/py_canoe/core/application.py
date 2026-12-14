@@ -1,4 +1,5 @@
 import sys
+import shutil
 from pathlib import Path
 from typing import Any
 
@@ -212,9 +213,19 @@ class Application:
                         f"EnsureDispatch AttributeError: {error}; clearing "
                         "generated typelib modules and falling back to Dispatch."
                     )
+                    gen_py_path = Path(win32com.__gen_path__)
+                    try:
+                        if gen_py_path.exists():
+                            shutil.rmtree(gen_py_path)
+                    except OSError as cleanup_error:
+                        logger.warning(
+                            f"Could not clear generated typelib cache "
+                            f"{gen_py_path}: {cleanup_error}"
+                        )
                     for key in list(sys.modules.keys()):
                         if key.startswith("win32com.gen_py."):
                             del sys.modules[key]
+                    gencache.Rebuild(verbose=0)
                     return win32com.client.Dispatch(self.CANOE_APP_NAME)
 
             handle = self._com_session.invoke(create_application)
