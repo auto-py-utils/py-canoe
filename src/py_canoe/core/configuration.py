@@ -707,22 +707,26 @@ class Configuration:
 
         all_test_cases = tm_obj.get_all_test_cases()
 
+        # A selection that cannot be applied must fail loudly. Running the module
+        # anyway would execute every case, which is exactly what the caller tried
+        # to avoid.
         if not all_test_cases:
-            logger.warning(f'No test cases found in test module ({tm_obj.name}).')
-            return
+            raise RuntimeError(
+                f'No test cases found in test module ({tm_obj.name}); '
+                f'cannot apply the case selection.'
+            )
 
         # When matching by title, check up front whether any title is available.
         # Many module types (e.g. CAPL test modules) do not expose a Title at
-        # all. If no title exists at all, there is nothing to match against,
-        # so warn once and skip the whole matching loop (matching empty
-        # titles would never hit and just wastes a full iteration).
+        # all, so there is nothing to match against.
         if match_by == "title" and not any(tc.title for tc in all_test_cases.values()):
-            logger.warning(
+            raise RuntimeError(
                 f'Test module "{tm_obj.name}" has no test case titles available; '
-                f'title patterns will not match anything, skipping selection.'
+                f'cannot match by title.'
             )
-            return
 
+        desired: dict[str, bool] = {}
+        enable_matches = 0
         for tc_name, tc in all_test_cases.items():
             # Match against the requested attribute (name or title).
             match_value = tc.title if match_by == "title" else tc.name
@@ -735,12 +739,14 @@ class Configuration:
                     matched_disable = True
                     break
 
-            # Check enable patterns only if not matched by disable
-            if not matched_disable:
-                for pattern in enable_patterns:
-                    if self._match_test_case_name(match_value, pattern):
-                        matched_enable = True
-                        break
+            # Check enable patterns independently of disable patterns: a case
+            # that is enabled by a pattern but then disabled still counts as a
+            # match of the enable list.
+            for pattern in enable_patterns:
+                if self._match_test_case_name(match_value, pattern):
+                    matched_enable = True
+                    break
+            enable_matches += matched_enable
 
             # Apply the decision:
             #   - matched disable: always disable
@@ -750,40 +756,57 @@ class Configuration:
             #   - neither matched and no enable patterns:
             #     leave as-is (disable-only mode, don't touch others)
             if matched_disable:
-                if tc.enabled:
-                    tc.enabled = False
-                    logger.debug(f'Test case "{tc_name}" disabled by pattern match.')
+                desired[tc_name] = False
             elif matched_enable:
-                if not tc.enabled:
-                    tc.enabled = True
-                    logger.debug(f'Test case "{tc_name}" enabled by pattern match.')
-            elif enable_patterns and tc.enabled:
-                # Enable patterns provided but this case didn't match any of
-                # them (and wasn't caught by a disable pattern either).
-                # Disable it so only the requested cases actually run.
-                tc.enabled = False
-                logger.debug(f'Test case "{tc_name}" disabled (not in enable list).')
+                desired[tc_name] = True
+            elif enable_patterns:
+                desired[tc_name] = False
+            else:
+                continue
+
+            if tc.enabled != desired[tc_name]:
+                tc.enabled = desired[tc_name]
+                logger.debug(f'Test case "{tc_name}" set to enabled={desired[tc_name]}.')
+
+        if enable_patterns and enable_matches == 0:
+            raise RuntimeError(
+                f'Enable patterns {list(enable_patterns)} matched no test case in '
+                f'test module ({tm_obj.name}).'
+            )
+
+        # Read back: CANoe may ignore an Enabled write (for example on modules that
+        # do not support it). Without this check the module would run with the
+        # wrong selection and nothing would report it.
+        not_applied = [
+            name for name, want in desired.items()
+            if all_test_cases[name].enabled != want
+        ]
+        if not_applied:
+            raise RuntimeError(
+                f'Failed to apply the case selection in test module ({tm_obj.name}); '
+                f'Enabled did not change for: {not_applied}'
+            )
 
     def execute_test_module(self, test_module_name: str, enable_test_cases: Sequence[str] = (), disable_test_cases: Sequence[str] = (), match_by: str = "name") -> int:
+        test_verdict = {0: 'NotAvailable',
+                        1: 'Passed',
+                        2: 'Failed',
+                        3: 'None (not available for test modules)',
+                        4: 'Inconclusive (not available for test modules)',
+                        5: 'ErrorInTestSystem (not available for test modules)', }
+        tm_obj = self._find_test_module(test_module_name)
+        if tm_obj is None:
+            raise RuntimeError(f'test module "{test_module_name}" not found.')
         try:
-            test_verdict = {0: 'NotAvailable',
-                            1: 'Passed',
-                            2: 'Failed',
-                            3: 'None (not available for test modules)',
-                            4: 'Inconclusive (not available for test modules)',
-                            5: 'ErrorInTestSystem (not available for test modules)', }
-            execution_result = 0
-            tm_obj = self._find_test_module(test_module_name)
-            if tm_obj is not None:
-                self._apply_test_case_selection(tm_obj, enable_test_cases, disable_test_cases, match_by=match_by)
-                tm_obj.start()
-                tm_obj.wait_for_completion()
-                execution_result = tm_obj.verdict
-                logger.info(f'test module "{test_module_name}", verdict = {test_verdict[execution_result]}')
-            return execution_result
+            self._apply_test_case_selection(tm_obj, enable_test_cases, disable_test_cases, match_by=match_by)
+            tm_obj.start()
+            tm_obj.wait_for_completion()
+            execution_result = tm_obj.verdict
         except Exception as e:
-            logger.error(f'failed to execute test module. {e}')
-            return 0
+            logger.error(f'failed to execute test module "{test_module_name}". {e}')
+            raise
+        logger.info(f'test module "{test_module_name}", verdict = {test_verdict[execution_result]}')
+        return execution_result
 
     def _find_test_module(self, test_module_name: str) -> TestModule | None:
         """Find a test module by name from the cached test modules list.

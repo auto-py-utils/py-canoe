@@ -182,6 +182,32 @@ def test_registry_release_invalidates_the_released_handle(com_session):
 
 
 @pytest.mark.unit
+def test_lookup_member_falls_back_to_dispatch_when_typed_wrapper_lacks_member(com_session):
+    class TypedWrapper:
+        _oleobj_ = "ole-object"
+
+    with patch(
+        "win32com.client.dynamic.Dispatch",
+        return_value=SimpleNamespace(TestModules="modules"),
+    ) as dispatch:
+        assert com_session._lookup_member(TypedWrapper(), "TestModules") == "modules"
+
+    dispatch.assert_called_once_with("ole-object")
+
+
+@pytest.mark.unit
+def test_lookup_member_uses_typed_member_without_dispatch(com_session):
+    class TypedWrapper:
+        Name = "typed"
+        _oleobj_ = "ole-object"
+
+    with patch("win32com.client.dynamic.Dispatch") as dispatch:
+        assert com_session._lookup_member(TypedWrapper(), "Name") == "typed"
+
+    dispatch.assert_not_called()
+
+
+@pytest.mark.unit
 def test_com_proxy_routes_properties_methods_and_iteration_through_the_sta(com_session):
     handle = com_session.invoke(
         lambda: _FakeComObject(9012, "root", children=[_FakeComObject(9013, "child")])

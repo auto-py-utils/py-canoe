@@ -369,6 +369,12 @@ test_folder.name = '重命名后的文件夹'
 # 递归获取测试环境中所有测试模块（含文件夹中的）
 all_modules = test_env.get_all_test_modules()
 
+# 按层级获取文件夹和测试模块（测试分组与测试用例保持嵌套）
+for node in test_env.get_test_module_tree():
+    print(node.kind, node.name, node.enabled)  # 例如 TestTreeNodeKind.FOLDER, 'F1', True
+    for child in node.children:
+        ...  # 模块 -> 分组 -> 用例，每个节点都有 .name、.enabled、.ident、.children
+
 # 访问报告设置
 report = test_env.report
 print(report.last_written_full_name)  # 最后一次生成的测试报告路径

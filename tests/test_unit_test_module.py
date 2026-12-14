@@ -9,10 +9,15 @@ Unit tests for test module and test case features:
 - Configuration.get_test_module_result (report + test case verdicts)
 """
 
-from unittest.mock import MagicMock, Mock, patch
+from contextlib import contextmanager
+from unittest.mock import MagicMock, Mock, PropertyMock, patch
+
+import pytest
 
 from py_canoe.core.child_elements.test_case import TestCase
+from py_canoe.core.child_elements.test_environment import TestEnvironment
 from py_canoe.core.child_elements.test_module import TestModule
+from py_canoe.core.child_elements.test_module_tree import TestTreeNodeKind
 from py_canoe.core.child_elements.test_tree_element import (
     TestTreeElement,
     TestTreeElementType,
@@ -35,39 +40,29 @@ def _make_test_case(name="TC_001", enabled=True, verdict=0, title="Test Case 001
 
 
 def _make_test_case_item(name, enabled=True, verdict=0, title=None):
-    """Build a mock TestSequenceItem for a TestCase.
-
-    The production code uses win32com.client.CastTo(item, "ITestCase") to obtain
-    the TestCase interface, so the mock only needs the plain TestCase attributes
-    (Name/Enabled/Verdict/Title). CastTo is patched in the callers below.
-
-    A real TestCase has no `.Sequence` attribute (only TestGroups do), so we
-    explicitly block it on the mock. Otherwise MagicMock auto-creates `.Sequence`
-    and the cast-side-effect helper would misclassify the item as a group.
-    """
+    """Build a mock TestSequenceItem for a TestCase (Type == 1)."""
     item = MagicMock()
     item.Name = name
+    item.Type = 1
     item.Enabled = enabled
     item.Verdict = verdict
     item.Title = title if title is not None else name
-    del item.Sequence
     return item
 
 
 def _make_group_item(name, child_items):
-    """Build a mock TestSequenceItem for a TestGroup.
+    """Build a mock TestSequenceItem for a TestGroup (Type == 2).
 
-    A group exposes a nested Sequence (iterable) of child items. CastTo to
-    "ITestGroup" returns this object, and its .Sequence yields child_items.
+    A group exposes its children through SequenceEx.
     """
     group = MagicMock()
     group.Name = name
+    group.Type = 2
     child_sequence = MagicMock()
     child_sequence.Count = len(child_items)
     child_sequence.Item = lambda idx: child_items[idx - 1]
-    # Make the group's Sequence iterable (production code does `for x in seq`).
     child_sequence.__iter__ = lambda self: iter(child_items)
-    group.Sequence = child_sequence
+    group.SequenceEx = child_sequence
     return group
 
 
@@ -78,25 +73,6 @@ def _make_sequence_mock(items):
     sequence.Item = lambda idx: items[idx - 1]
     sequence.__iter__ = lambda self: iter(items)
     return sequence
-
-
-def _cast_to_side_effect(obj, cls):
-    """Mock win32com.client.CastTo.
-
-    In real CANoe, casting a TestCase to "ITestGroup" (or vice versa) raises.
-    We emulate that: a group item carries a `.Sequence` attribute, a TestCase
-    does not. Casting to the wrong interface raises TypeError so the
-    production code's try/except falls through to the correct branch.
-    """
-    if cls == "ITestGroup":
-        if not hasattr(obj, "Sequence"):
-            raise TypeError("Cannot cast TestCase to ITestGroup")
-        return obj
-    if cls == "ITestCase":
-        if hasattr(obj, "Sequence"):
-            raise TypeError("Cannot cast TestGroup to ITestCase")
-        return obj
-    return obj
 
 
 def _make_test_module_wrapper(test_cases=None):
@@ -122,7 +98,7 @@ def _make_test_module_wrapper(test_cases=None):
         )
         for tc in test_cases
     ]
-    com.Sequence = _make_sequence_mock(items)
+    com.SequenceEx = _make_sequence_mock(items)
 
     # Mock test_module_events
     events = MagicMock()
@@ -133,8 +109,7 @@ def _make_test_module_wrapper(test_cases=None):
     }
 
     with patch("win32com.client.Dispatch", side_effect=lambda x: x), \
-         patch("win32com.client.WithEvents", return_value=events), \
-         patch("win32com.client.CastTo", side_effect=_cast_to_side_effect):
+         patch("win32com.client.WithEvents", return_value=events):
         tm = TestModule(com)
 
     return tm
@@ -156,14 +131,13 @@ def _make_test_module_with_groups():
         name="TC_Top", enabled=False, verdict=2, title="TC Top Level"
     )
 
-    com.Sequence = _make_sequence_mock([tc_top, group])
+    com.SequenceEx = _make_sequence_mock([tc_top, group])
 
     events = MagicMock()
     events.TEST_REPORT_INFORMATION = {}
 
     with patch("win32com.client.Dispatch", side_effect=lambda x: x), \
-         patch("win32com.client.WithEvents", return_value=events), \
-         patch("win32com.client.CastTo", side_effect=_cast_to_side_effect):
+         patch("win32com.client.WithEvents", return_value=events):
         tm = TestModule(com)
 
     return tm
@@ -263,8 +237,7 @@ class TestModuleTestCases:
             {"name": "TC_001", "enabled": True, "verdict": 1},
             {"name": "TC_002", "enabled": False, "verdict": 2},
         ])
-        with patch("win32com.client.Dispatch", side_effect=lambda x: x), \
-             patch("win32com.client.CastTo", side_effect=_cast_to_side_effect):
+        with patch("win32com.client.Dispatch", side_effect=lambda x: x):
             result = tm.get_all_test_cases()
         assert len(result) == 2
         assert "TC_001" in result
@@ -276,16 +249,14 @@ class TestModuleTestCases:
             {"name": "TC_001", "enabled": True, "verdict": 0},
             {"name": "TC_002", "enabled": False, "verdict": 0},
         ])
-        with patch("win32com.client.Dispatch", side_effect=lambda x: x), \
-             patch("win32com.client.CastTo", side_effect=_cast_to_side_effect):
+        with patch("win32com.client.Dispatch", side_effect=lambda x: x):
             result = tm.get_all_test_cases()
         assert result["TC_001"].enabled is True
         assert result["TC_002"].enabled is False
 
     def test_get_all_test_cases_with_nested_groups(self):
         tm = _make_test_module_with_groups()
-        with patch("win32com.client.Dispatch", side_effect=lambda x: x), \
-             patch("win32com.client.CastTo", side_effect=_cast_to_side_effect):
+        with patch("win32com.client.Dispatch", side_effect=lambda x: x):
             result = tm.get_all_test_cases()
         assert len(result) == 2
         assert "TC_Top" in result
@@ -295,8 +266,7 @@ class TestModuleTestCases:
         tm = _make_test_module_wrapper([
             {"name": "TC_001", "enabled": True, "verdict": 1},
         ])
-        with patch("win32com.client.Dispatch", side_effect=lambda x: x), \
-             patch("win32com.client.CastTo", side_effect=_cast_to_side_effect):
+        with patch("win32com.client.Dispatch", side_effect=lambda x: x):
             tc = tm.get_test_case("TC_001")
         assert tc is not None
         assert tc.name == "TC_001"
@@ -305,8 +275,7 @@ class TestModuleTestCases:
         tm = _make_test_module_wrapper([
             {"name": "TC_001", "enabled": True, "verdict": 1},
         ])
-        with patch("win32com.client.Dispatch", side_effect=lambda x: x), \
-             patch("win32com.client.CastTo", side_effect=_cast_to_side_effect):
+        with patch("win32com.client.Dispatch", side_effect=lambda x: x):
             tc = tm.get_test_case("NonExistent")
         assert tc is None
 
@@ -314,43 +283,37 @@ class TestModuleTestCases:
         tm = _make_test_module_wrapper([
             {"name": "TC_001", "enabled": True, "verdict": 2},
         ])
-        with patch("win32com.client.Dispatch", side_effect=lambda x: x), \
-             patch("win32com.client.CastTo", side_effect=_cast_to_side_effect):
+        with patch("win32com.client.Dispatch", side_effect=lambda x: x):
             assert tm.get_test_case_verdict("TC_001") == 2
 
     def test_get_test_case_verdict_not_found(self):
         tm = _make_test_module_wrapper([])
-        with patch("win32com.client.Dispatch", side_effect=lambda x: x), \
-             patch("win32com.client.CastTo", side_effect=_cast_to_side_effect):
+        with patch("win32com.client.Dispatch", side_effect=lambda x: x):
             assert tm.get_test_case_verdict("NonExistent") == -1
 
     def test_get_test_case_enabled_found(self):
         tm = _make_test_module_wrapper([
             {"name": "TC_001", "enabled": False, "verdict": 0},
         ])
-        with patch("win32com.client.Dispatch", side_effect=lambda x: x), \
-             patch("win32com.client.CastTo", side_effect=_cast_to_side_effect):
+        with patch("win32com.client.Dispatch", side_effect=lambda x: x):
             assert tm.get_test_case_enabled("TC_001") is False
 
     def test_get_test_case_enabled_not_found(self):
         tm = _make_test_module_wrapper([])
-        with patch("win32com.client.Dispatch", side_effect=lambda x: x), \
-             patch("win32com.client.CastTo", side_effect=_cast_to_side_effect):
+        with patch("win32com.client.Dispatch", side_effect=lambda x: x):
             assert tm.get_test_case_enabled("NonExistent") is None
 
     def test_set_test_case_enabled_success(self):
         tm = _make_test_module_wrapper([
             {"name": "TC_001", "enabled": False, "verdict": 0},
         ])
-        with patch("win32com.client.Dispatch", side_effect=lambda x: x), \
-             patch("win32com.client.CastTo", side_effect=_cast_to_side_effect):
+        with patch("win32com.client.Dispatch", side_effect=lambda x: x):
             result = tm.set_test_case_enabled("TC_001", True)
         assert result is True
 
     def test_set_test_case_enabled_not_found(self):
         tm = _make_test_module_wrapper([])
-        with patch("win32com.client.Dispatch", side_effect=lambda x: x), \
-             patch("win32com.client.CastTo", side_effect=_cast_to_side_effect):
+        with patch("win32com.client.Dispatch", side_effect=lambda x: x):
             result = tm.set_test_case_enabled("NonExistent", True)
         assert result is False
 
@@ -359,8 +322,7 @@ class TestModuleTestCases:
             {"name": "TC_001", "enabled": True, "verdict": 1},
             {"name": "TC_002", "enabled": False, "verdict": 2},
         ])
-        with patch("win32com.client.Dispatch", side_effect=lambda x: x), \
-             patch("win32com.client.CastTo", side_effect=_cast_to_side_effect):
+        with patch("win32com.client.Dispatch", side_effect=lambda x: x):
             result = tm.get_all_test_case_verdicts()
         assert result["TC_001"]["verdict"] == 1
         assert result["TC_001"]["verdict_name"] == "Passed"
@@ -513,15 +475,14 @@ class TestApplyTestCaseSelection:
 
         com = MagicMock()
         com.Name = "TestMod1"
-        com.Sequence = _make_sequence_mock(items)
+        com.SequenceEx = _make_sequence_mock(items)
 
         # In production, _find_test_module returns a TestModule wrapper (built in
         # fetch_test_modules). _apply_test_case_selection calls
         # tm_obj.get_all_test_cases() directly, so the stored object must be a
         # TestModule wrapper, not the raw COM mock.
         with patch("win32com.client.Dispatch", side_effect=lambda x: x), \
-             patch("win32com.client.WithEvents", return_value=MagicMock()), \
-             patch("win32com.client.CastTo", side_effect=_cast_to_side_effect):
+             patch("win32com.client.WithEvents", return_value=MagicMock()):
             tm_wrapper = TestModule(com)
 
         cfg._Configuration__test_modules = [
@@ -536,8 +497,7 @@ class TestApplyTestCaseSelection:
             {"name": "TC_001", "enabled": True},
         ])
         with patch("win32com.client.Dispatch", side_effect=lambda x: x), \
-             patch("win32com.client.WithEvents", return_value=MagicMock()), \
-             patch("win32com.client.CastTo", side_effect=_cast_to_side_effect):
+             patch("win32com.client.WithEvents", return_value=MagicMock()):
             cfg._apply_test_case_selection(com, (), ())
         assert items[0].Enabled is True
 
@@ -547,8 +507,7 @@ class TestApplyTestCaseSelection:
             {"name": "TC_002", "enabled": False},
         ])
         with patch("win32com.client.Dispatch", side_effect=lambda x: x), \
-             patch("win32com.client.WithEvents", return_value=MagicMock()), \
-             patch("win32com.client.CastTo", side_effect=_cast_to_side_effect):
+             patch("win32com.client.WithEvents", return_value=MagicMock()):
             cfg._apply_test_case_selection(com, ["TC_001"], ())
         assert items[0].Enabled is True   # TC_001 enabled
         assert items[1].Enabled is False  # TC_002 unchanged
@@ -559,8 +518,7 @@ class TestApplyTestCaseSelection:
             {"name": "TC_slow_001", "enabled": True},
         ])
         with patch("win32com.client.Dispatch", side_effect=lambda x: x), \
-             patch("win32com.client.WithEvents", return_value=MagicMock()), \
-             patch("win32com.client.CastTo", side_effect=_cast_to_side_effect):
+             patch("win32com.client.WithEvents", return_value=MagicMock()):
             cfg._apply_test_case_selection(com, ["*"], ["*slow*"])
         assert items[0].Enabled is True   # TC_001 stays enabled
         assert items[1].Enabled is False  # TC_slow_001 disabled
@@ -570,8 +528,7 @@ class TestApplyTestCaseSelection:
             {"name": "TC_slow_001", "enabled": True},
         ])
         with patch("win32com.client.Dispatch", side_effect=lambda x: x), \
-             patch("win32com.client.WithEvents", return_value=MagicMock()), \
-             patch("win32com.client.CastTo", side_effect=_cast_to_side_effect):
+             patch("win32com.client.WithEvents", return_value=MagicMock()):
             cfg._apply_test_case_selection(com, ["*"], ["*slow*"])
         assert items[0].Enabled is False
 
@@ -585,8 +542,7 @@ class TestApplyTestCaseSelection:
             {"name": "XM_CSflash_FUNC_071", "enabled": False},
         ])
         with patch("win32com.client.Dispatch", side_effect=lambda x: x), \
-             patch("win32com.client.WithEvents", return_value=MagicMock()), \
-             patch("win32com.client.CastTo", side_effect=_cast_to_side_effect):
+             patch("win32com.client.WithEvents", return_value=MagicMock()):
             # Pass a STRING, not a list - this used to enable both cases.
             cfg._apply_test_case_selection(com, "XM_CSflash_FUNC_00*", ())
         # Only the case matching the full pattern should be enabled.
@@ -602,39 +558,67 @@ class TestApplyTestCaseSelection:
             {"name": "TC_002", "enabled": False, "title": "WiFi Scan Test"},
         ])
         with patch("win32com.client.Dispatch", side_effect=lambda x: x), \
-             patch("win32com.client.WithEvents", return_value=MagicMock()), \
-             patch("win32com.client.CastTo", side_effect=_cast_to_side_effect):
+             patch("win32com.client.WithEvents", return_value=MagicMock()):
             cfg._apply_test_case_selection(com, "*BLE*", (), match_by="title")
         assert items[0].Enabled is True    # title "BLE Connect Test" matches
         assert items[1].Enabled is False   # title "WiFi Scan Test" does not match
 
     def test_match_by_title_no_name_match(self):
         """A pattern matching the name but not the title must NOT enable the
-        case when match_by='title'."""
+        case when match_by='title'. Since nothing matches, the selection fails."""
         cfg, com, items = self._make_cfg_with_test_cases([
             {"name": "BLE_001", "enabled": False, "title": "Connect Test"},
         ])
         with patch("win32com.client.Dispatch", side_effect=lambda x: x), \
              patch("win32com.client.WithEvents", return_value=MagicMock()), \
-             patch("win32com.client.CastTo", side_effect=_cast_to_side_effect):
+             pytest.raises(RuntimeError, match="matched no test case"):
             cfg._apply_test_case_selection(com, "BLE*", (), match_by="title")
         assert items[0].Enabled is False   # name matches but title does not
 
-    def test_match_by_title_skips_when_no_titles(self):
+    def test_match_by_title_raises_when_no_titles(self):
         """When no test case exposes a Title (e.g. CAPL modules), match_by='title'
-        must warn once and skip the whole matching loop (no name fallback).
-        No case is enabled and the loop body is never executed."""
+        must raise instead of silently running the module with its current state."""
         cfg, com, items = self._make_cfg_with_test_cases([
             {"name": "XM_CSflash_FUNC_002", "enabled": False, "title": ""},
             {"name": "XM_CSflash_FUNC_071", "enabled": False, "title": ""},
         ])
         with patch("win32com.client.Dispatch", side_effect=lambda x: x), \
              patch("win32com.client.WithEvents", return_value=MagicMock()), \
-             patch("win32com.client.CastTo", side_effect=_cast_to_side_effect):
+             pytest.raises(RuntimeError, match="no test case titles"):
             cfg._apply_test_case_selection(com, "XM_CSflash_FUNC_00*", (), match_by="title")
-        # Loop skipped entirely: cases keep their original (disabled) state.
-        assert items[0].Enabled is False   # XM_CSflash_FUNC_002 untouched
-        assert items[1].Enabled is False   # XM_CSflash_FUNC_071 untouched
+        assert items[0].Enabled is False
+        assert items[1].Enabled is False
+
+    def test_raises_when_module_has_no_test_cases(self):
+        """An empty case list must not fall through to running every case."""
+        cfg, com, _items = self._make_cfg_with_test_cases([])
+        with patch("win32com.client.Dispatch", side_effect=lambda x: x), \
+             patch("win32com.client.WithEvents", return_value=MagicMock()), \
+             pytest.raises(RuntimeError, match="No test cases found"):
+            cfg._apply_test_case_selection(com, ["TC_001"], ())
+
+    def test_raises_when_enable_pattern_matches_nothing(self):
+        """Selecting cases that do not exist must fail, not run the whole module."""
+        cfg, com, _items = self._make_cfg_with_test_cases([
+            {"name": "TC_001", "enabled": True},
+        ])
+        with patch("win32com.client.Dispatch", side_effect=lambda x: x), \
+             patch("win32com.client.WithEvents", return_value=MagicMock()), \
+             pytest.raises(RuntimeError, match="matched no test case"):
+            cfg._apply_test_case_selection(com, ["TC_999"], ())
+
+    def test_raises_when_enabled_write_is_not_applied(self):
+        """If CANoe ignores an Enabled write, the read-back must catch it."""
+        cfg, com, items = self._make_cfg_with_test_cases([
+            {"name": "TC_001", "enabled": True},
+            {"name": "TC_002", "enabled": False},
+        ])
+        # TC_002 should become enabled, but the write is silently dropped.
+        type(items[1]).Enabled = PropertyMock(return_value=False)
+        with patch("win32com.client.Dispatch", side_effect=lambda x: x), \
+             patch("win32com.client.WithEvents", return_value=MagicMock()), \
+             pytest.raises(RuntimeError, match="Enabled did not change"):
+            cfg._apply_test_case_selection(com, ["TC_002"], ())
 
 
 # ===========================================================================
@@ -742,15 +726,15 @@ class TestExecuteTestModuleWithPatterns:
 
         mock_apply.assert_called_once_with(mock_tm, ["*BLE*"], (), match_by="title")
 
-    def test_execute_not_found_returns_zero(self):
+    def test_execute_not_found_raises(self):
         cfg = Configuration.__new__(Configuration)
         cfg._Configuration__test_modules = []
         cfg._Configuration__test_modules_loaded = True
 
-        result = cfg.execute_test_module("NonExistent")
-        assert result == 0
+        with pytest.raises(RuntimeError, match="not found"):
+            cfg.execute_test_module("NonExistent")
 
-    def test_execute_exception_returns_zero(self):
+    def test_execute_exception_propagates_and_is_not_reported_as_verdict(self):
         cfg = Configuration.__new__(Configuration)
         mock_tm = MagicMock()
         mock_tm.start.side_effect = Exception("COM error")
@@ -759,10 +743,21 @@ class TestExecuteTestModuleWithPatterns:
         ]
         cfg._Configuration__test_modules_loaded = True
 
-        with patch("py_canoe.core.configuration.Configuration._apply_test_case_selection"):
-            result = cfg.execute_test_module("TestMod1")
+        with patch("py_canoe.core.configuration.Configuration._apply_test_case_selection"), \
+             pytest.raises(Exception, match="COM error"):
+            cfg.execute_test_module("TestMod1")
 
-        assert result == 0
+    def test_selection_failure_prevents_module_start(self):
+        """If the case selection cannot be applied, the module must not be started."""
+        cfg, mock_tm = self._make_cfg_with_mock_tm(verdict=1)
+
+        with patch(
+            "py_canoe.core.configuration.Configuration._apply_test_case_selection",
+            side_effect=RuntimeError("selection failed"),
+        ), pytest.raises(RuntimeError, match="selection failed"):
+            cfg.execute_test_module("TestMod1", enable_test_cases=["TC_001"])
+
+        mock_tm.start.assert_not_called()
 
 
 # ===========================================================================
@@ -796,8 +791,7 @@ class TestGetTestModuleResult:
         ])
 
         with patch("py_canoe.core.configuration.Configuration._find_test_module", return_value=tm), \
-             patch("win32com.client.Dispatch", side_effect=lambda x: x), \
-             patch("win32com.client.CastTo", side_effect=_cast_to_side_effect):
+             patch("win32com.client.Dispatch", side_effect=lambda x: x):
             result = cfg.get_test_module_result("TestMod1")
 
         assert "test_module" in result
@@ -815,8 +809,7 @@ class TestGetTestModuleResult:
         cfg, tm = self._make_cfg_for_result([], verdict=2)
 
         with patch("py_canoe.core.configuration.Configuration._find_test_module", return_value=tm), \
-             patch("win32com.client.Dispatch", side_effect=lambda x: x), \
-             patch("win32com.client.CastTo", side_effect=_cast_to_side_effect):
+             patch("win32com.client.Dispatch", side_effect=lambda x: x):
             result = cfg.get_test_module_result("TestMod1")
 
         assert result["verdict"] == 2
@@ -830,8 +823,7 @@ class TestGetTestModuleResult:
         })
 
         with patch("py_canoe.core.configuration.Configuration._find_test_module", return_value=tm), \
-             patch("win32com.client.Dispatch", side_effect=lambda x: x), \
-             patch("win32com.client.CastTo", side_effect=_cast_to_side_effect):
+             patch("win32com.client.Dispatch", side_effect=lambda x: x):
             result = cfg.get_test_module_result("TestMod1")
 
         assert result["report"]["success"] is True
@@ -844,8 +836,7 @@ class TestGetTestModuleResult:
         ])
 
         with patch("py_canoe.core.configuration.Configuration._find_test_module", return_value=tm), \
-             patch("win32com.client.Dispatch", side_effect=lambda x: x), \
-             patch("win32com.client.CastTo", side_effect=_cast_to_side_effect):
+             patch("win32com.client.Dispatch", side_effect=lambda x: x):
             result = cfg.get_test_module_result("TestMod1")
 
         # test_cases is now a list of snapshot dicts
@@ -864,8 +855,7 @@ class TestGetTestModuleResult:
         ])
 
         with patch("py_canoe.core.configuration.Configuration._find_test_module", return_value=tm), \
-             patch("win32com.client.Dispatch", side_effect=lambda x: x), \
-             patch("win32com.client.CastTo", side_effect=_cast_to_side_effect):
+             patch("win32com.client.Dispatch", side_effect=lambda x: x):
             result = cfg.get_test_module_result("TestMod1")
 
         assert isinstance(result["test_cases"], list)
@@ -882,8 +872,7 @@ class TestGetTestModuleResult:
         ])
 
         with patch("py_canoe.core.configuration.Configuration._find_test_module", return_value=tm), \
-             patch("win32com.client.Dispatch", side_effect=lambda x: x), \
-             patch("win32com.client.CastTo", side_effect=_cast_to_side_effect):
+             patch("win32com.client.Dispatch", side_effect=lambda x: x):
             result = cfg.get_test_module_result("TestMod1")
 
         assert result["test_module"] == "TestMod1"
@@ -900,8 +889,7 @@ class TestGetTestModuleResult:
         ])
 
         with patch("py_canoe.core.configuration.Configuration._find_test_module", return_value=tm), \
-             patch("win32com.client.Dispatch", side_effect=lambda x: x), \
-             patch("win32com.client.CastTo", side_effect=_cast_to_side_effect):
+             patch("win32com.client.Dispatch", side_effect=lambda x: x):
             result = cfg.get_test_module_result("TestMod1")
 
         assert result["total"] == 2
@@ -913,8 +901,7 @@ class TestGetTestModuleResult:
         cfg, tm = self._make_cfg_for_result([])
 
         with patch("py_canoe.core.configuration.Configuration._find_test_module", return_value=tm), \
-             patch("win32com.client.Dispatch", side_effect=lambda x: x), \
-             patch("win32com.client.CastTo", side_effect=_cast_to_side_effect):
+             patch("win32com.client.Dispatch", side_effect=lambda x: x):
             result = cfg.get_test_module_result("TestMod1")
 
         assert result["total"] == 0
@@ -1354,4 +1341,168 @@ class TestExecuteTestConfigurationWithPatterns:
         assert mock_enable.call_args[0][1] == ()
         assert mock_enable.call_args[0][2] == ()
         assert mock_enable.call_args[0][3] == "name"
+
+
+# ===========================================================================
+# Test module hierarchy (SequenceEx) and environment folder/module tree
+# ===========================================================================
+
+def _make_collection(items):
+    """Build a 1-based Count/Item COM collection mock."""
+    collection = MagicMock()
+    collection.Count = len(items)
+    collection.Item = lambda idx: items[idx - 1]
+    return collection
+
+
+def _make_sequence_ex_item(name, item_type, enabled=True, ident="", children=()):
+    """Build a TestSequenceItemEx mock. Only groups expose nested children."""
+    item = MagicMock()
+    item.Name = name
+    item.Type = item_type
+    item.Enabled = enabled
+    item.Ident = ident
+    item.SequenceEx = _make_collection(list(children))
+    return item
+
+
+def _make_com_node(name, enabled=True, **collections):
+    """Build a COM mock with Name/Enabled and the given sub-collections set as attributes."""
+    node = MagicMock()
+    node.Name = name
+    node.Enabled = enabled
+    for attr, value in collections.items():
+        setattr(node, attr, value)
+    return node
+
+
+@contextmanager
+def _com_patches():
+    with patch("win32com.client.Dispatch", side_effect=lambda x: x), \
+         patch("win32com.client.WithEvents", return_value=MagicMock()):
+        yield
+
+
+def _make_module_with_sequence_ex(name, items):
+    com = _make_com_node(name, SequenceEx=_make_collection(items))
+    with _com_patches():
+        return TestModule(com)
+
+
+class TestGetAllTestCasesWithProxies:
+    """Regression: win32com.client.CastTo rejects py-canoe session proxies.
+
+    get_all_test_cases must not depend on CastTo, otherwise the case list is
+    silently empty and no case selection or result lookup works.
+    """
+
+    def test_collects_nested_cases_without_cast_to(self):
+        nested_case = _make_sequence_ex_item("TC_Deep", 1)
+        inner_group = _make_sequence_ex_item("G_Inner", 2, children=[nested_case])
+        tm = _make_module_with_sequence_ex("M", [
+            _make_sequence_ex_item("TC_Top", 1),
+            _make_sequence_ex_item("G_Outer", 2, children=[inner_group]),
+        ])
+
+        with patch("win32com.client.CastTo", side_effect=Exception("CastTo must not be used")):
+            cases = tm.get_all_test_cases()
+
+        assert set(cases) == {"TC_Top", "TC_Deep"}
+
+
+class TestGetTestTree:
+    def test_keeps_group_nesting_and_case_attributes(self):
+        nested_case = _make_sequence_ex_item("TC_Deep", 1, ident="ID-3")
+        inner_group = _make_sequence_ex_item("G_Inner", 2, children=[nested_case])
+        tm = _make_module_with_sequence_ex("M", [
+            _make_sequence_ex_item("TC_Top", 1, enabled=False, ident="ID-1"),
+            _make_sequence_ex_item("G_Outer", 2, children=[
+                _make_sequence_ex_item("TC_In", 1, ident="ID-2"),
+                inner_group,
+            ]),
+        ])
+
+        tree = tm.get_test_tree()
+
+        assert [n.name for n in tree] == ["TC_Top", "G_Outer"]
+        top_case, outer_group = tree
+        assert top_case.kind is TestTreeNodeKind.CASE
+        assert top_case.enabled is False
+        assert top_case.ident == "ID-1"
+        assert top_case.children == ()
+        assert outer_group.kind is TestTreeNodeKind.GROUP
+        assert outer_group.ident == ""
+        assert [c.name for c in outer_group.children] == ["TC_In", "G_Inner"]
+        assert outer_group.children[0].ident == "ID-2"
+        deep_case = outer_group.children[1].children[0]
+        assert deep_case.name == "TC_Deep"
+        assert deep_case.ident == "ID-3"
+
+    def test_empty_sequence_returns_empty_list(self):
+        assert _make_module_with_sequence_ex("M", []).get_test_tree() == []
+
+    def test_undefined_item_has_no_children(self):
+        tm = _make_module_with_sequence_ex("M", [_make_sequence_ex_item("X", 0)])
+
+        (node,) = tm.get_test_tree()
+
+        assert node.kind is TestTreeNodeKind.UNDEFINED
+        assert node.children == ()
+        assert node.ident == ""
+
+
+class TestGetTestModuleTree:
+    def test_folders_nest_sub_folders_and_modules(self):
+        module_in_sub = _make_com_node("M_sub", SequenceEx=_make_collection([]))
+        sub_folder = _make_com_node(
+            "F_sub", enabled=False,
+            Folders=_make_collection([]),
+            TestModules=_make_collection([module_in_sub]),
+        )
+        module_in_folder = _make_com_node(
+            "M_folder",
+            SequenceEx=_make_collection([_make_sequence_ex_item("TC_A", 1, ident="ID-A")]),
+        )
+        folder = _make_com_node(
+            "F1",
+            Folders=_make_collection([sub_folder]),
+            TestModules=_make_collection([module_in_folder]),
+        )
+        direct_module = _make_com_node("M_direct", SequenceEx=_make_collection([]))
+        env_com = _make_com_node(
+            "Env",
+            Folders=_make_collection([folder]),
+            TestModules=_make_collection([direct_module]),
+        )
+
+        with _com_patches():
+            tree = TestEnvironment(env_com).get_test_module_tree()
+
+        assert [n.name for n in tree] == ["F1", "M_direct"]
+        f1, m_direct = tree
+        assert f1.kind is TestTreeNodeKind.FOLDER
+        assert [c.name for c in f1.children] == ["F_sub", "M_folder"]
+        f_sub, m_folder = f1.children
+        assert f_sub.kind is TestTreeNodeKind.FOLDER
+        assert f_sub.enabled is False
+        assert [c.name for c in f_sub.children] == ["M_sub"]
+        assert f_sub.children[0].kind is TestTreeNodeKind.MODULE
+        assert m_folder.kind is TestTreeNodeKind.MODULE
+        assert m_folder.children[0].ident == "ID-A"
+        assert m_direct.kind is TestTreeNodeKind.MODULE
+
+    def test_tree_read_releases_event_sinks_of_temporary_modules(self):
+        sink = MagicMock()
+        module_com = _make_com_node("M", SequenceEx=_make_collection([]))
+        env_com = _make_com_node(
+            "Env",
+            Folders=_make_collection([]),
+            TestModules=_make_collection([module_com]),
+        )
+
+        with _com_patches(), patch("win32com.client.WithEvents", return_value=sink):
+            tree = TestEnvironment(env_com).get_test_module_tree()
+
+        assert [n.name for n in tree] == ["M"]
+        sink.close.assert_called_once()
 

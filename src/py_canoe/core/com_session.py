@@ -166,7 +166,7 @@ class ComSession:
         kwargs: dict[str, object],
     ) -> object:
         return self.invoke(
-            lambda *resolved_args, **resolved_kwargs: getattr(
+            lambda *resolved_args, **resolved_kwargs: self._lookup_member(
                 self._resolve_handle(
                     ComObjectHandle(
                         method.session_id, method.object_id, method.generation
@@ -386,8 +386,19 @@ class ComSession:
         self._objects[object_id] = _RegisteredObject(value, identity)
         return ComObjectHandle(self._session_id, object_id, self._generation)
 
+    def _lookup_member(self, target: object, name: str) -> object:
+        # Typed win32com wrappers can lack members that CANoe exposes at runtime
+        # (e.g. ITestEnvironment.TestModules on CANoe 18.5); IDispatch still has them.
+        try:
+            return getattr(target, name)
+        except AttributeError:
+            from win32com.client import dynamic
+
+            ole_object = object.__getattribute__(target, "_oleobj_")
+            return getattr(dynamic.Dispatch(ole_object), name)
+
     def _get_attribute(self, handle: ComObjectHandle, name: str) -> object:
-        value = getattr(self._resolve_handle(handle), name)
+        value = self._lookup_member(self._resolve_handle(handle), name)
         if callable(value) and not self._is_com_object(value):
             return ComMethodHandle(
                 handle.session_id, handle.object_id, handle.generation, name
